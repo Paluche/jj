@@ -21,7 +21,7 @@ use tracing::instrument;
 
 use crate::cli_util::CommandHelper;
 use crate::cli_util::export_working_copy_changes_to_git;
-use crate::cli_util::print_snapshot_result;
+use crate::cli_util::print_snapshot_result_without_newly_tracked;
 use crate::cli_util::print_unmatched_explicit_paths;
 use crate::command_error::CommandError;
 use crate::complete;
@@ -141,7 +141,9 @@ pub(crate) async fn cmd_file_untrack(
     let repo = tx.commit("untrack paths").await?;
     locked_ws.finish(repo.op_id().clone()).await?;
     print_unmatched_explicit_paths(ui, &workspace_command, &fileset_expression, [&wc_tree]).await?;
-    print_snapshot_result(
+    // The files the snapshot reports as newly tracked are the ones that stay
+    // tracked because they aren't ignored, which was already reported above.
+    print_snapshot_result_without_newly_tracked(
         ui,
         &snapshot_result,
         workspace_command.env().path_converter(),
