@@ -137,6 +137,7 @@ use jj_lib::ui_path::UiPathParseError;
 use jj_lib::working_copy::CheckoutStats;
 use jj_lib::working_copy::SnapshotOptions;
 use jj_lib::working_copy::SnapshotProgress;
+use jj_lib::working_copy::SnapshotResult;
 use jj_lib::working_copy::SnapshotStats;
 use jj_lib::working_copy::UntrackedReason;
 use jj_lib::working_copy::WorkingCopy;
@@ -461,22 +462,29 @@ impl CommandHelper {
     /// Loads workspace and repo, then snapshots the working copy if allowed.
     #[instrument(skip(self, ui))]
     pub async fn workspace_helper(&self, ui: &Ui) -> Result<WorkspaceCommandHelper, CommandError> {
-        let (workspace_command, stats, _) = self.workspace_helper_with_stats(ui).await?;
-        print_snapshot_stats(ui, &stats, workspace_command.env().path_converter())?;
+        let (workspace_command, maybe_snapshot_result, _) =
+            self.workspace_helper_with_result(ui).await?;
+        print_maybe_snapshot_result(
+            ui,
+            &maybe_snapshot_result,
+            workspace_command.env().path_converter(),
+        )?;
         Ok(workspace_command)
     }
 
     /// Loads workspace and repo, then snapshots the working copy if allowed.
-    /// Returns [`SnapshotStats`] and a bool indicating if a snapshot was taken.
+    /// Returns the [`SnapshotResult`] and a bool indicating if a snapshot was
+    /// taken.
     ///
     /// Note that unless you have a good reason not to do so, you should always
-    /// call [`print_snapshot_stats`] with the [`SnapshotStats`] returned by
-    /// this function to present possible untracked files to the user.
+    /// call [`print_maybe_snapshot_result`] with the [`Option<SnapshotResult>`]
+    /// returned by this function to present possible untracked files to the
+    /// user.
     #[instrument(skip(self, ui))]
-    pub async fn workspace_helper_with_stats(
+    pub async fn workspace_helper_with_result(
         &self,
         ui: &Ui,
-    ) -> Result<(WorkspaceCommandHelper, SnapshotStats, bool), CommandError> {
+    ) -> Result<(WorkspaceCommandHelper, Option<SnapshotResult>, bool), CommandError> {
         let workspace = self.load_workspace()?;
         let env = self.workspace_environment(ui, &workspace)?;
         // Acquire the lock to ensure that the loaded repo points to the head
@@ -489,7 +497,7 @@ impl CommandHelper {
             .transpose()?;
         let workspace_command = self.load_from_workspace(ui, workspace, env).await?;
         let Some(git_import_export_lock) = git_import_export_lock else {
-            return Ok((workspace_command, SnapshotStats::default(), false));
+            return Ok((workspace_command, None, false));
         };
 
         let old_repo = workspace_command.repo().clone();
@@ -497,7 +505,7 @@ impl CommandHelper {
         // Recovery may merge concurrent operations, which --at-op=@ forbids.
         let auto_update_stale = workspace_command.env().base.auto_update_stale()?
             && self.data.global_args.at_operation.is_none();
-        let (workspace_command, stats) = workspace_command
+        let (workspace_command, maybe_snapshot_result) = workspace_command
             .snapshot_or_recover_stale(
                 ui,
                 &snapshot_config,
@@ -507,7 +515,7 @@ impl CommandHelper {
             .await?;
 
         let changed = old_repo.op_id() != workspace_command.repo().op_id();
-        Ok((workspace_command, stats, changed))
+        Ok((workspace_command, maybe_snapshot_result, changed))
     }
 
     /// Loads workspace and repo, but never snapshots the working copy. Most
@@ -606,12 +614,13 @@ impl CommandHelper {
     /// recovery cannot preserve the requested operation.
     ///
     /// Note that unless you have a good reason not to do so, you should always
-    /// call [`print_snapshot_stats`] with the [`SnapshotStats`] returned by
-    /// this function to present possible untracked files to the user.
+    /// call [`print_maybe_snapshot_result`] with the [`Option<SnapshotResult>`]
+    /// returned by this function to present possible untracked files to the
+    /// user.
     pub async fn recover_stale_working_copy(
         &self,
         ui: &Ui,
-    ) -> Result<(WorkspaceCommandHelper, SnapshotStats), CommandError> {
+    ) -> Result<(WorkspaceCommandHelper, Option<SnapshotResult>), CommandError> {
         // Recovery updates the working copy, so check that it's writable before
         // snapshotting or loading the repo.
         let global_args = &self.data.global_args;
@@ -636,7 +645,7 @@ impl CommandHelper {
         let workspace = self.load_workspace()?;
         let snapshot_config = env.load_snapshot_config(ui, workspace.repo_loader().store())?;
         let mut event_handler = CliRunnerEventHandler::new(ui, &env);
-        let (runner, stats) = WorkspaceOperationRunner::recover_stale_working_copy(
+        let (runner, maybe_snapshot_result) = WorkspaceOperationRunner::recover_stale_working_copy(
             &mut event_handler,
             workspace,
             env.base.clone(),
@@ -647,7 +656,10 @@ impl CommandHelper {
         .await?;
         // The runner may have updated the environment.
         env.base = runner.env().clone();
-        Ok((WorkspaceCommandHelper { runner, env }, stats))
+        Ok((
+            WorkspaceCommandHelper { runner, env },
+            maybe_snapshot_result,
+        ))
     }
 
     /// Loads command environment for the given `workspace`.
@@ -1463,10 +1475,10 @@ impl WorkspaceCommandHelper {
         config: &SnapshotConfig,
         git_import_export_lock: &GitImportExportLock,
         auto_update_stale: bool,
-    ) -> Result<(Self, SnapshotStats), RunnerError> {
+    ) -> Result<(Self, Option<SnapshotResult>), RunnerError> {
         let Self { runner, mut env } = self;
         let mut event_handler = CliRunnerEventHandler::new(ui, &env);
-        let (runner, stats) = runner
+        let (runner, maybe_snapshot_result) = runner
             .snapshot_or_recover_stale(
                 &mut event_handler,
                 config,
@@ -1476,7 +1488,7 @@ impl WorkspaceCommandHelper {
             .await?;
         // The runner may have updated the environment.
         env.base = runner.env().clone();
-        Ok((Self { runner, env }, stats))
+        Ok((Self { runner, env }, maybe_snapshot_result))
     }
 
     /// Finishes `tx`, printing events to `ui`. See
@@ -1499,11 +1511,11 @@ impl WorkspaceCommandHelper {
     pub async fn maybe_snapshot(&mut self, ui: &Ui) -> Result<(), CommandError> {
         let config = self.load_snapshot_config(ui)?;
         let mut event_handler = CliRunnerEventHandler::new(ui, &self.env);
-        let stats = self
+        let maybe_snapshot_result = self
             .runner
             .maybe_snapshot(&mut event_handler, &config)
             .await?;
-        print_snapshot_stats(ui, &stats, self.env().path_converter())?;
+        print_maybe_snapshot_result(ui, &maybe_snapshot_result, self.env().path_converter())?;
         Ok(())
     }
 
@@ -2751,11 +2763,33 @@ fn print_invalid_utf8_paths(
     Ok(())
 }
 
-pub fn print_snapshot_stats(
+/// Returns the stats of the snapshot, or empty stats if no snapshot was taken.
+pub fn snapshot_stats_from_maybe_result(
+    maybe_snapshot_result: Option<SnapshotResult>,
+) -> SnapshotStats {
+    maybe_snapshot_result.map_or(SnapshotStats::default(), |r| r.stats)
+}
+
+/// Like [`print_snapshot_result`], but does nothing if no snapshot was taken.
+pub fn print_maybe_snapshot_result(
     ui: &Ui,
-    stats: &SnapshotStats,
+    maybe_result: &Option<SnapshotResult>,
     path_converter: &RepoPathUiConverter,
 ) -> io::Result<()> {
+    if let Some(result) = maybe_result.as_ref() {
+        print_snapshot_result(ui, result, path_converter)
+    } else {
+        Ok(())
+    }
+}
+
+/// Prints the paths the snapshot skipped, and a hint about large files.
+pub fn print_snapshot_result(
+    ui: &Ui,
+    result: &SnapshotResult,
+    path_converter: &RepoPathUiConverter,
+) -> io::Result<()> {
+    let stats = &result.stats;
     print_untracked_files(ui, &stats.untracked_paths, path_converter)?;
     print_invalid_utf8_paths(ui, &stats.invalid_utf8_paths, path_converter)?;
 

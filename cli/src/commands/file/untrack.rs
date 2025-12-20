@@ -21,7 +21,7 @@ use tracing::instrument;
 
 use crate::cli_util::CommandHelper;
 use crate::cli_util::export_working_copy_changes_to_git;
-use crate::cli_util::print_snapshot_stats;
+use crate::cli_util::print_snapshot_result;
 use crate::cli_util::print_unmatched_explicit_paths;
 use crate::command_error::CommandError;
 use crate::complete;
@@ -84,9 +84,10 @@ pub(crate) async fn cmd_file_untrack(
     // because they're ignored. Then build a new tree from the original without
     // those files. We avoid simply snapshotting because it might include new
     // file contents, which we shouldn't do in this transaction.
-    let (snapshot_tree, stats) = locked_ws.locked_wc().snapshot(&options).await?;
+    let snapshot_result = locked_ws.locked_wc().snapshot(&options).await?;
+    let snapshot_tree = &snapshot_result.new_tree;
     let mut tree_builder = MergedTreeBuilder::new(wc_tree.clone());
-    let mut changes = wc_tree.diff(&snapshot_tree, matcher.as_ref());
+    let mut changes = wc_tree.diff(snapshot_tree, matcher.as_ref());
     while let Some(entry) = changes.next().await {
         if entry.values?.after.is_absent() {
             tree_builder.set_or_remove(entry.path, None);
@@ -140,6 +141,10 @@ pub(crate) async fn cmd_file_untrack(
     let repo = tx.commit("untrack paths").await?;
     locked_ws.finish(repo.op_id().clone()).await?;
     print_unmatched_explicit_paths(ui, &workspace_command, &fileset_expression, [&wc_tree]).await?;
-    print_snapshot_stats(ui, &stats, workspace_command.env().path_converter())?;
+    print_snapshot_result(
+        ui,
+        &snapshot_result,
+        workspace_command.env().path_converter(),
+    )?;
     Ok(())
 }
