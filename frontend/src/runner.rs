@@ -718,12 +718,14 @@ impl WorkspaceOperationRunner {
                     let SnapshotStats {
                         mut untracked_paths,
                         mut invalid_utf8_paths,
+                        ignored_paths,
                     } = stale_stats;
                     untracked_paths.extend(fresh_stats.untracked_paths);
                     invalid_utf8_paths.extend(fresh_stats.invalid_utf8_paths);
                     SnapshotStats {
                         untracked_paths,
                         invalid_utf8_paths,
+                        ignored_paths,
                     }
                 };
                 Ok((runner, merged_stats))
