@@ -15,7 +15,7 @@
 use tracing::instrument;
 
 use crate::cli_util::CommandHelper;
-use crate::cli_util::print_snapshot_stats;
+use crate::cli_util::print_maybe_snapshot_result;
 use crate::command_error::CommandError;
 use crate::command_error::cli_error;
 use crate::ui::Ui;
@@ -39,8 +39,12 @@ pub async fn cmd_workspace_update_stale(
     if command.global_args().at_operation.is_some() {
         return Err(cli_error("--at-op is not respected"));
     }
-    let (workspace_command, stats) = command.recover_stale_working_copy(ui).await?;
-    print_snapshot_stats(ui, &stats, workspace_command.env().path_converter())?;
+    let (workspace_command, maybe_snapshot_result) = command.recover_stale_working_copy(ui).await?;
+    print_maybe_snapshot_result(
+        ui,
+        &maybe_snapshot_result,
+        workspace_command.env().path_converter(),
+    )?;
 
     Ok(())
 }

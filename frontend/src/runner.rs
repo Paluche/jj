@@ -62,6 +62,7 @@ use jj_lib::working_copy::ResetError;
 use jj_lib::working_copy::SnapshotError;
 use jj_lib::working_copy::SnapshotOptions;
 use jj_lib::working_copy::SnapshotProgress;
+use jj_lib::working_copy::SnapshotResult;
 use jj_lib::working_copy::SnapshotStats;
 use jj_lib::working_copy::WorkingCopyStateError;
 use jj_lib::workspace;
@@ -658,8 +659,8 @@ impl WorkspaceOperationRunner {
     /// repo is loaded at the head operation and the working copy is updated to
     /// the working-copy commit there. If the working copy's operation can't be
     /// found, a recovery commit with the working copy's contents is created
-    /// instead. Returns the runner at the head operation and the stats from
-    /// snapshotting.
+    /// instead. Returns the runner at the head operation and the result of
+    /// snapshotting, if a snapshot was taken.
     pub async fn recover_stale_working_copy(
         event_handler: &mut dyn RunnerEventHandler,
         workspace: Workspace,
@@ -667,7 +668,7 @@ impl WorkspaceOperationRunner {
         options: RunnerOptions,
         config: &SnapshotConfig,
         git_import_export_lock: &GitImportExportLock,
-    ) -> Result<(Self, SnapshotStats), RunnerError> {
+    ) -> Result<(Self, Option<SnapshotResult>), RunnerError> {
         // Recovery updates the working copy, so check before reading the
         // working copy's operation (the missing-operation path loads at head,
         // which can merge concurrent operations).
@@ -691,7 +692,7 @@ impl WorkspaceOperationRunner {
                 // operation, then merge the divergent operations. The wc_commit_id of the
                 // merged repo wouldn't change because the old one wins, but it's probably
                 // fine if we picked the new wc_commit_id.
-                let stale_stats = runner
+                let stale_result = runner
                     .snapshot_working_copy(event_handler, config, git_import_export_lock)
                     .await?;
 
@@ -711,27 +712,26 @@ impl WorkspaceOperationRunner {
                 // will also be imported if it was updated after the working
                 // copy became stale. The result wouldn't be ideal, but there
                 // should be no data loss at least.
-                let fresh_stats = runner
+                let fresh_result = runner
                     .snapshot_impl(event_handler, config, git_import_export_lock)
                     .await?;
-                let merged_stats = {
-                    let SnapshotStats {
-                        mut untracked_paths,
-                        mut invalid_utf8_paths,
-                        ignored_paths,
-                        mut newly_tracked_paths,
-                    } = stale_stats;
-                    untracked_paths.extend(fresh_stats.untracked_paths);
-                    invalid_utf8_paths.extend(fresh_stats.invalid_utf8_paths);
-                    newly_tracked_paths.extend(fresh_stats.newly_tracked_paths);
-                    SnapshotStats {
-                        untracked_paths,
-                        invalid_utf8_paths,
-                        ignored_paths,
-                        newly_tracked_paths,
-                    }
+                let merged_result = if let Some(fresh_result) = fresh_result {
+                    let new_tree = fresh_result.new_tree;
+                    let mut stats = stale_result.map_or_else(SnapshotStats::default, |r| r.stats);
+                    stats
+                        .untracked_paths
+                        .extend(fresh_result.stats.untracked_paths);
+                    stats
+                        .invalid_utf8_paths
+                        .extend(fresh_result.stats.invalid_utf8_paths);
+                    stats
+                        .newly_tracked_paths
+                        .extend(fresh_result.stats.newly_tracked_paths);
+                    Some(SnapshotResult { new_tree, stats })
+                } else {
+                    stale_result
                 };
-                Ok((runner, merged_stats))
+                Ok((runner, merged_result))
             }
             Err(err @ OpStoreError::ObjectNotFound { .. }) => {
                 event_handler
@@ -739,14 +739,14 @@ impl WorkspaceOperationRunner {
                     .await
                     .map_err(RunnerError::EventHandling)?;
                 let mut runner = Self::load_at_head(event_handler, workspace, env, options).await?;
-                let stats = runner
+                let snapshot_result = runner
                     .create_and_check_out_recovery_commit(
                         event_handler,
                         config,
                         git_import_export_lock,
                     )
                     .await?;
-                Ok((runner, stats))
+                Ok((runner, snapshot_result))
             }
             Err(err) => Err(err.into()),
         }
@@ -755,22 +755,22 @@ impl WorkspaceOperationRunner {
     /// Snapshots the working copy if it may be snapshotted. If it's stale and
     /// `auto_update_stale` is set, it's recovered with
     /// [`Self::recover_stale_working_copy()`] instead. Returns the runner and
-    /// the stats from snapshotting.
+    /// the result of snapshotting, if a snapshot was taken.
     pub async fn snapshot_or_recover_stale(
         mut self,
         event_handler: &mut dyn RunnerEventHandler,
         config: &SnapshotConfig,
         git_import_export_lock: &GitImportExportLock,
         auto_update_stale: bool,
-    ) -> Result<(Self, SnapshotStats), RunnerError> {
+    ) -> Result<(Self, Option<SnapshotResult>), RunnerError> {
         if !self.may_snapshot_working_copy {
-            return Ok((self, SnapshotStats::default()));
+            return Ok((self, None));
         }
         match self
             .snapshot_impl(event_handler, config, git_import_export_lock)
             .await
         {
-            Ok(stats) => Ok((self, stats)),
+            Ok(snapshot_result) => Ok((self, snapshot_result)),
             Err(RunnerError::StaleWorkingCopy(_)) if auto_update_stale => {
                 // This is done here rather than inside snapshot_working_copy()
                 // to avoid recursive locking of the working copy.
@@ -882,7 +882,7 @@ impl WorkspaceOperationRunner {
         event_handler: &mut dyn RunnerEventHandler,
         config: &SnapshotConfig,
         git_import_export_lock: &GitImportExportLock,
-    ) -> Result<SnapshotStats, RunnerError> {
+    ) -> Result<Option<SnapshotResult>, RunnerError> {
         self.check_working_copy_writable()?;
 
         let workspace_name = self.workspace.workspace_name().to_owned();
@@ -946,17 +946,17 @@ to the current parents may contain changes from multiple commits.
 
     /// Snapshots the working copy if it may be snapshotted, importing Git HEAD
     /// and refs first and after if the working copy is shared with Git.
-    /// Otherwise, returns empty stats.
+    /// Otherwise, returns `None`.
     ///
-    /// The returned [`SnapshotStats`] include files that weren't tracked, which
-    /// should usually be presented to the user.
+    /// The stats of the returned [`SnapshotResult`] include files that weren't
+    /// tracked, which should usually be presented to the user.
     pub async fn maybe_snapshot(
         &mut self,
         event_handler: &mut dyn RunnerEventHandler,
         config: &SnapshotConfig,
-    ) -> Result<SnapshotStats, RunnerError> {
+    ) -> Result<Option<SnapshotResult>, RunnerError> {
         if !self.may_snapshot_working_copy {
-            return Ok(SnapshotStats::default());
+            return Ok(None);
         }
         let git_import_export_lock = self.lock_git_import_export()?;
         self.snapshot_impl(event_handler, config, &git_import_export_lock)
@@ -966,15 +966,16 @@ to the current parents may contain changes from multiple commits.
     /// Snapshots the working copy, importing Git HEAD and refs first and after
     /// if the working copy is shared with Git.
     ///
-    /// The returned [`SnapshotStats`] include files that weren't tracked, which
-    /// should usually be presented to the user.
+    /// The stats of the returned [`SnapshotResult`] include files that weren't
+    /// tracked, which should usually be presented to the user. `None` is
+    /// returned if the workspace has been deleted.
     #[instrument(skip_all)]
     async fn snapshot_impl(
         &mut self,
         event_handler: &mut dyn RunnerEventHandler,
         config: &SnapshotConfig,
         git_import_export_lock: &GitImportExportLock,
-    ) -> Result<SnapshotStats, RunnerError> {
+    ) -> Result<Option<SnapshotResult>, RunnerError> {
         assert!(self.may_snapshot_working_copy);
         #[cfg(feature = "git")]
         if self.env.working_copy_shared_with_git() {
@@ -985,7 +986,7 @@ to the current parents may contain changes from multiple commits.
         // pointing to the new working-copy commit might not be exported.
         // In that situation, the ref would be conflicted anyway, so export
         // failure is okay.
-        let stats = self
+        let result = self
             .snapshot_working_copy(event_handler, config, git_import_export_lock)
             .await?;
 
@@ -995,7 +996,7 @@ to the current parents may contain changes from multiple commits.
             self.import_export_git_refs(event_handler, import_options, git_import_export_lock)
                 .await?;
         }
-        Ok(stats)
+        Ok(result)
     }
 
     /// Imports new HEAD from the colocated Git repo.
@@ -1210,7 +1211,7 @@ to the current parents may contain changes from multiple commits.
         config: &SnapshotConfig,
         #[cfg_attr(not(feature = "git"), expect(unused_variables))]
         git_import_export_lock: &GitImportExportLock,
-    ) -> Result<SnapshotStats, RunnerError> {
+    ) -> Result<Option<SnapshotResult>, RunnerError> {
         assert!(self.may_snapshot_working_copy);
         let workspace_name = self.workspace_name().to_owned();
         let repo = self.repo().clone();
@@ -1224,16 +1225,17 @@ to the current parents may contain changes from multiple commits.
         else {
             // If the workspace has been deleted, it's unclear what to do, so we just skip
             // committing the working copy.
-            return Ok(SnapshotStats::default());
+            return Ok(None);
         };
 
         self.user_repo = ReadonlyUserRepo::new(repo, self.env.new_id_prefix_context());
-        let (new_tree, stats) = {
+        let snapshot_result = {
             let mut options = options;
             let progress = event_handler.snapshot_progress();
             options.progress = progress.as_deref();
             locked_ws.locked_wc().snapshot(&options).await?
         };
+        let new_tree = &snapshot_result.new_tree;
         if new_tree.tree_ids_and_labels() != wc_commit.tree().tree_ids_and_labels() {
             let mut tx = self
                 .options
@@ -1337,7 +1339,7 @@ to the current parents may contain changes from multiple commits.
                 .finish(self.user_repo.repo().op_id().clone())
                 .await?;
         }
-        Ok(stats)
+        Ok(Some(snapshot_result))
     }
 
     /// Like `finish_transaction()`, but for callers that already hold the Git
