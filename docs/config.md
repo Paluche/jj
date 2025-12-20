@@ -704,6 +704,17 @@ The default values are defined in [templates.toml].
 
 [templates.toml]: https://github.com/jj-vcs/jj/blob/main/cli/src/config/templates.toml
 
+### Disable showing newly tracked message
+
+By default, a message is printed when jj starts automatically tracking a file
+while snapshotting the working copy. This behavior can be disabled with the
+following configuration:
+
+```toml
+[ui]
+show-newly-tracked = false
+```
+
 ## List
 
 ### Default Template
