@@ -1010,8 +1010,10 @@ fn test_new_with_editor_flag() -> TestResult {
     // --editor without -m opens the editor with an empty description
     std::fs::write(&edit_script, "dump editor0")?;
     let output = work_dir.run_jj(["new", "--editor"]);
-    insta::assert_snapshot!(output, @"
+    insta::assert_snapshot!(output, @r"
     ------- stderr -------
+    Auto-tracking 1 new file:
+    A file1
     Working copy  (@) now at: rlvkpnrz 79133a65 (empty) (no description set)
     Parent commit (@-)      : qpvuntsm c664a51b (no description set)
     [EOF]
