@@ -441,8 +441,10 @@ fn test_workspaces_add_at_operation() {
 
     main_dir.write_file("file1", "");
     let output = main_dir.run_jj(["commit", "-m1"]);
-    insta::assert_snapshot!(output, @"
+    insta::assert_snapshot!(output, @r"
     ------- stderr -------
+    Auto-tracking 1 new file:
+    A file1
     Working copy  (@) now at: rlvkpnrz 59e07459 (empty) (no description set)
     Parent commit (@-)      : qpvuntsm 9e4b0b91 1
     [EOF]
@@ -450,8 +452,10 @@ fn test_workspaces_add_at_operation() {
 
     main_dir.write_file("file2", "");
     let output = main_dir.run_jj(["commit", "-m2"]);
-    insta::assert_snapshot!(output, @"
+    insta::assert_snapshot!(output, @r"
     ------- stderr -------
+    Auto-tracking 1 new file:
+    A file2
     Working copy  (@) now at: kkmpptxz 6e9610ac (empty) (no description set)
     Parent commit (@-)      : rlvkpnrz 8b7259b9 2
     [EOF]
@@ -1281,10 +1285,12 @@ fn test_workspaces_current_op_discarded_by_other(automatic: bool) {
         ");
 
         let output = secondary_dir.run_jj(["workspace", "update-stale"]);
-        insta::assert_snapshot!(output, @"
+        insta::assert_snapshot!(output, @r"
         ------- stderr -------
         Failed to read working copy's current operation; attempting recovery. Error message from read attempt: Object dfa076218911fb4f3adcb8dc66ea39d9dcf159c1b5df633087977a4c25448ac58ddcf809a8f8379f92b2a2f387467d5706d175aa4df9d205e2facbb381adea94 of type operation not found
         Created and checked out recovery commit 866928d1e0fd
+        Auto-tracking 1 new file:
+        A added
         [EOF]
         ");
     }
@@ -1927,6 +1933,8 @@ fn test_workspaces_remove_snapshots_before_removal() {
     let output = main_dir.run_jj(["workspace", "remove", "secondary"]);
     insta::assert_snapshot!(output.normalize_backslash(), @r#"
     ------- stderr -------
+    Auto-tracking 1 new file:
+    A ../secondary/unsnapshotted.txt
     Snapshot commit created for workspace 'secondary': 8301ff5c10e7
     Removed workspace directory "$TEST_ENV/secondary".
     [EOF]
@@ -1974,6 +1982,8 @@ fn test_workspaces_remove_snapshots_stale_before_removal() {
     let output = main_dir.run_jj(["workspace", "remove", "secondary"]);
     insta::assert_snapshot!(output.normalize_backslash(), @r#"
     ------- stderr -------
+    Auto-tracking 1 new file:
+    A ../secondary/unsnapshotted.txt
     Snapshot commit created for workspace 'secondary': ff0805347b96
     Removed workspace directory "$TEST_ENV/secondary".
     [EOF]
@@ -2631,7 +2641,7 @@ fn test_workspaces_rename_workspace_from_before_workspace_store() {
     ");
 
     let output = main_dir.run_jj(["workspace", "list", "-T", r#"name ++ ": " ++ root ++ "\n""#]);
-    insta::assert_snapshot!(output, @"
+    insta::assert_snapshot!(output, @r"
     third: 
     [EOF]
     ");
